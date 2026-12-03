@@ -1,46 +1,126 @@
-import { open, unlink, stat, readFile, mkdir, writeFile, link } from "node:fs/promises";
-import { spawn } from "node:child_process";
-import { join } from "node:path";
+import { mkdir } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { spawn, spawnSync } from "node:child_process";
+import { createRequire } from "node:module";
+import os from "node:os";
+import { dirname, join, resolve as resolvePath } from "node:path";
+import process from "node:process";
+import { fileURLToPath } from "node:url";
 
 const inProcessLocks = new Map<string, Promise<void>>();
+const heldLockDirs = new AsyncLocalStorage<ReadonlySet<string>>();
 
 export interface LockOptions {
   timeoutMs?: number;
+  /** @deprecated Kernel flock releases instantaneously on process exit; kept for caller compatibility. */
   staleThresholdMs?: number;
-  /** Optional barrier hook for deterministic main lock testing */
-  onAfterStaleInspection?: (info: LockInfo) => Promise<void> | void;
-  /** Optional barrier hook for deterministic coordinator lock testing */
-  onAfterCoordinatorInspection?: (info: CoordinatorLockInfo) => Promise<void> | void;
-  /** Optional barrier hook for testing the critical interval between verification and removal */
-  onBeforeCoordinatorRemoval?: (info: CoordinatorLockInfo) => Promise<void> | void;
-  /** Optional barrier hook to simulate coordinator metadata write failure */
-  onBeforeCoordinatorMetadataWrite?: () => Promise<void> | void;
-  /** Optional barrier hook to simulate main lock metadata write failure or pause */
-  onBeforeMainLockMetadataWrite?: () => Promise<void> | void;
-  /** Optional barrier hook to simulate pause or failure immediately before atomic publish */
-  onBeforePublish?: () => Promise<void> | void;
 }
 
-export interface LockInfo {
-  pid: number;
-  createdAt: number;
-  token?: string;
-}
-
-export interface CoordinatorLockInfo {
-  pid: number;
-  token: string;
-  createdAt: number;
-}
-
-export interface CoordinatorLease {
-  token: string;
+export interface OsFileLockLease {
   filePath: string;
-  fsFile?: {
-    unlock(): Promise<void>;
-    close(): void;
-  };
-  release?: () => Promise<void> | void;
+  release: () => Promise<void> | void;
+}
+
+interface SteleLockAddon {
+  tryLockFile(path: string): object | null;
+  unlockFile(handle: object): void;
+  isFileLocked(path: string): boolean;
+}
+
+let cachedSteleAddon: SteleLockAddon | null | undefined;
+
+function resolveStelePkgRootFromRequire(): string | null {
+  try {
+    const req = createRequire(import.meta.url);
+    try {
+      return dirname(req.resolve("@tty-pt/stele/package.json"));
+    } catch {
+      for (let d = dirname(req.resolve("@tty-pt/stele")), i = 0; i < 4; i++, d = dirname(d)) {
+        if (existsSync(join(d, "package.json"))) return d;
+      }
+    }
+  } catch { /* ignore */ }
+  return null;
+}
+
+function loadSteleLockAddon(): SteleLockAddon | null {
+  if (cachedSteleAddon !== undefined) return cachedSteleAddon;
+  try {
+    if (typeof process === "undefined" || typeof process.dlopen !== "function") {
+      cachedSteleAddon = null;
+      return null;
+    }
+    const here = dirname(fileURLToPath(import.meta.url));
+    const cwd = process.cwd();
+    const home = os.homedir();
+    const baseKey = `${process.platform}-${process.arch}`;
+    const keys = process.platform === "linux" ? [`${baseKey}-musl`, baseKey] : [baseKey];
+
+    const pkgRoots = [
+      resolvePath(here, "../../../../external/libstele/npm"),
+      resolvePath(here, "../../stele"),
+      resolvePath(here, "../node_modules/@tty-pt/stele"),
+      resolvePath(here, "../../node_modules/@tty-pt/stele"),
+      resolvePath(here, "../../../node_modules/@tty-pt/stele"),
+      resolvePath(here, "../../../../node_modules/@tty-pt/stele"),
+      resolvePath(here, "../../../../../node_modules/@tty-pt/stele"),
+      resolvePath(cwd, "node_modules/@tty-pt/stele"),
+      resolvePath(cwd, ".pi/agent/npm/node_modules/@tty-pt/stele"),
+      resolvePath(cwd, ".pi/npm/node_modules/@tty-pt/stele"),
+      resolvePath(cwd, ".pi/extensions/pi-mm/node_modules/@tty-pt/stele"),
+      resolvePath(home, ".pi/agent/npm/node_modules/@tty-pt/stele"),
+      resolvePath(home, ".pi/npm/node_modules/@tty-pt/stele"),
+      resolvePath(home, "node_modules/@tty-pt/stele"),
+    ];
+    const reqRoot = resolveStelePkgRootFromRequire();
+    if (reqRoot) pkgRoots.push(reqRoot);
+
+    const candidates: string[] = [];
+    for (const root of pkgRoots) {
+      candidates.push(join(root, "build", "Release", "stele_node.node"));
+      for (const key of keys) {
+        candidates.push(
+          join(root, "prebuilds", key, "stele.node"),
+          join(root, "prebuilds", key, "stele_node.node"),
+        );
+      }
+    }
+
+    const dlopenFlags =
+      os.constants?.dlopen &&
+      typeof os.constants.dlopen.RTLD_NOW === "number" &&
+      typeof os.constants.dlopen.RTLD_GLOBAL === "number"
+        ? os.constants.dlopen.RTLD_NOW | os.constants.dlopen.RTLD_GLOBAL
+        : undefined;
+
+    for (const candidate of candidates) {
+      if (!existsSync(candidate)) continue;
+      try {
+        const mod: { exports: Record<string, unknown> } = { exports: {} };
+        if (dlopenFlags !== undefined) {
+          process.dlopen(mod, candidate, dlopenFlags);
+        } else {
+          process.dlopen(mod, candidate);
+        }
+        const raw = mod.exports as Partial<SteleLockAddon>;
+        if (
+          typeof raw.tryLockFile === "function" &&
+          typeof raw.unlockFile === "function" &&
+          typeof raw.isFileLocked === "function"
+        ) {
+          cachedSteleAddon = raw as SteleLockAddon;
+          return cachedSteleAddon;
+        }
+      } catch {
+        // try next candidate
+      }
+    }
+  } catch {
+    // ignore
+  }
+  cachedSteleAddon = null;
+  return null;
 }
 
 export function isPidAlive(pid: number): boolean {
@@ -50,257 +130,207 @@ export function isPidAlive(pid: number): boolean {
     return true;
   } catch (err: unknown) {
     const code = (err as { code?: string })?.code;
-    if (code === "ESRCH") return false; // Confirmed: process does not exist
-    return true; // Fail closed: EPERM or ambiguous system error treats process as alive
+    if (code === "ESRCH") return false;
+    return true; // Fail closed on EPERM or ambiguous errors
   }
 }
 
-function acquireNodeFlock(
-  filePath: string,
-  payload: string,
-  token: string,
-  opts: LockOptions,
-): Promise<CoordinatorLease | null> {
-  return new Promise((resolve) => {
-    let resolved = false;
+/**
+ * Probes whether an exclusive OS advisory lock (flock) is currently held on lockPath
+ * without creating the file. Fails closed (returns true) on unexpected OS/permission errors.
+ */
+export async function isOsFileLocked(lockPath: string): Promise<boolean> {
+  // 1. Native @tty-pt/stele stl_file_lock_is_held (zero subprocesses, O_CLOEXEC)
+  const addon = loadSteleLockAddon();
+  if (addon) {
+    try {
+      return Boolean(addon.isFileLocked(lockPath));
+    } catch {
+      return true; // Fail closed on unexpected OS error (e.g. EACCES)
+    }
+  }
+
+  // 2. Deno native advisory lock probe
+  if (typeof Deno !== "undefined" && typeof Deno.open === "function") {
+    try {
+      const f = (await Deno.open(lockPath, { read: true, write: true })) as unknown as {
+        tryLock?(exclusive?: boolean): Promise<boolean>;
+        unlock(): Promise<void>;
+        close(): void;
+      };
+      if (typeof f.tryLock === "function") {
+        try {
+          const acquired = await f.tryLock(true);
+          if (acquired) {
+            await f.unlock();
+            f.close();
+            return false;
+          }
+          f.close();
+          return true;
+        } catch {
+          try { f.close(); } catch { /* ignore */ }
+          return true;
+        }
+      }
+      f.close();
+    } catch (err: unknown) {
+      if (err instanceof Deno.errors.NotFound) {
+        return false;
+      }
+      return true; // Fail closed on EACCES / ENOTDIR / etc.
+    }
+  }
+
+  // 3. POSIX flock CLI fallback (only when neither native addon nor Deno tryLock is available)
+  try {
+    if (!existsSync(lockPath)) return false;
+    const res = spawnSync("flock", ["-x", "-n", lockPath, "true"], { timeout: 200 });
+    return res.status !== 0;
+  } catch {
+    return true;
+  }
+}
+
+function tryAcquireNodeFlockFallback(lockFile: string): Promise<OsFileLockLease | null> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn("flock", ["-x", "-n", filePath, "sh", "-c", "printf READY\\n; exec cat"], {
+      child = spawn("flock", ["-x", "-n", lockFile, "sh", "-c", "printf READY\\n; exec cat"], {
         stdio: ["pipe", "pipe", "pipe"],
       });
-    } catch {
-      return resolve(null);
+    } catch (err) {
+      return reject(err);
     }
+
+    let stderr = "";
+    child.stderr?.on("data", (d) => {
+      stderr += d.toString();
+    });
 
     const cleanup = () => {
       try { child.stdin?.destroy(); } catch { /* ignore */ }
       try { child.kill(); } catch { /* ignore */ }
     };
 
-    child.stdout?.on("data", async (chunk) => {
-      if (resolved) return;
+    child.stdout?.on("data", (chunk) => {
+      if (settled) return;
       if (chunk.toString().includes("READY")) {
-        resolved = true;
-        try {
-          if (opts.onBeforeCoordinatorMetadataWrite) {
-            await opts.onBeforeCoordinatorMetadataWrite();
-          }
-          await writeFile(filePath, payload);
-          resolve({ token, filePath, release: cleanup });
-        } catch {
-          cleanup();
-          resolve(null);
-        }
+        settled = true;
+        resolve({ filePath: lockFile, release: cleanup });
       }
     });
 
-    child.on("exit", () => {
-      if (!resolved) { resolved = true; resolve(null); }
+    child.on("exit", (code) => {
+      if (settled) return;
+      settled = true;
+      // flock -n exits with 1 on EWOULDBLOCK contention; other errors fail closed
+      if (code === 1 && stderr.trim() === "") {
+        resolve(null);
+      } else {
+        reject(new Error(stderr.trim() || `flock failed with exit code ${code}`));
+      }
     });
-    child.on("error", () => {
-      if (!resolved) { resolved = true; resolve(null); }
+
+    child.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
     });
   });
 }
 
-async function acquireRecoveryCoordinationLock(
-  recoveryLockFile: string,
-  opts: LockOptions = {},
-): Promise<CoordinatorLease | null> {
-  const myPid = typeof process !== "undefined" ? process.pid : 0;
-  const myToken = crypto.randomUUID();
-  const payload = JSON.stringify({ pid: myPid, token: myToken, createdAt: Date.now() });
+const activeNativeHandles = new Set<object>();
 
-  // 1. OS-enforced advisory lock (flock) via Deno.open and tryLock(true)
+async function tryAcquireOsLockOnce(lockFile: string): Promise<OsFileLockLease | null> {
+  // 1. Native @tty-pt/stele N-API stl_file_lock_try (O_CLOEXEC, fixed-inode, zero subprocesses)
+  const addon = loadSteleLockAddon();
+  if (addon) {
+    const handle = addon.tryLockFile(lockFile);
+    if (!handle) return null;
+    activeNativeHandles.add(handle);
+    let released = false;
+    return {
+      filePath: lockFile,
+      release: () => {
+        if (released) return;
+        released = true;
+        activeNativeHandles.delete(handle);
+        addon.unlockFile(handle);
+      },
+    };
+  }
+
+  // 2. Deno native flock(2) on the exact same fixed inode
   if (typeof Deno !== "undefined" && typeof Deno.open === "function") {
-    try {
-      const f = await Deno.open(recoveryLockFile, { create: true, write: true, read: true });
-      const acquired = await f.tryLock(true);
-      if (acquired) {
-        try {
-          if (opts.onBeforeCoordinatorMetadataWrite) {
-            await opts.onBeforeCoordinatorMetadataWrite();
+    const f = (await Deno.open(lockFile, { create: true, read: true, write: true })) as unknown as {
+      tryLock?(exclusive?: boolean): Promise<boolean>;
+      unlock(): Promise<void>;
+      truncate(len?: number): Promise<void>;
+      write(p: Uint8Array): Promise<number>;
+      close(): void;
+    };
+    if (typeof f.tryLock === "function") {
+      try {
+        const acquired = await f.tryLock(true);
+        if (acquired) {
+          try {
+            const payload = JSON.stringify({ pid: typeof process !== "undefined" ? process.pid : Deno.pid }) + "\n";
+            await f.truncate(0);
+            await f.write(new TextEncoder().encode(payload));
+          } catch {
+            // Diagnostic write is best-effort; kernel flock owns exclusion
           }
-          await f.truncate(0);
-          await f.write(new TextEncoder().encode(payload));
-          return { token: myToken, filePath: recoveryLockFile, fsFile: f };
-        } catch {
-          try { await f.unlock(); } catch { /* ignore */ }
-          try { f.close(); } catch { /* ignore */ }
-          return null;
+          let released = false;
+          return {
+            filePath: lockFile,
+            release: async () => {
+              if (released) return;
+              released = true;
+              try { await f.unlock(); } catch { /* ignore */ }
+              try { f.close(); } catch { /* ignore */ }
+            },
+          };
         }
+        f.close();
+        return null;
+      } catch (err) {
+        try { f.close(); } catch { /* ignore */ }
+        throw err;
       }
-      f.close();
-
-      // Coordinator is held by another process: run hooks then strictly fail closed
-      const inspected: CoordinatorLockInfo = { pid: 0, token: "", createdAt: 0 };
-      if (opts.onAfterCoordinatorInspection) {
-        await opts.onAfterCoordinatorInspection(inspected);
-      }
-      if (opts.onBeforeCoordinatorRemoval) {
-        await opts.onBeforeCoordinatorRemoval(inspected);
-      }
-      // Strictly fail closed: never attempt uncoordinated deletion of an existing coordinator lock
-      return null;
-    } catch {
-      return null;
     }
+    f.close();
   }
 
-  // 2. Node.js OS advisory lock via flock (Linux / POSIX)
-  const nodeLease = await acquireNodeFlock(recoveryLockFile, payload, myToken, opts);
-  if (nodeLease) return nodeLease;
-
-  // 3. Filesystem fallback: exclusive file creation open("wx")
-  try {
-    const handle = await open(recoveryLockFile, "wx");
-    try {
-      if (opts.onBeforeCoordinatorMetadataWrite) {
-        await opts.onBeforeCoordinatorMetadataWrite();
-      }
-      await handle.write(new TextEncoder().encode(payload));
-    } catch (writeErr) {
-      try { await handle.close(); } catch { /* ignore */ }
-      await unlink(recoveryLockFile).catch(() => {});
-      throw writeErr;
-    }
-    await handle.close();
-    return { token: myToken, filePath: recoveryLockFile };
-  } catch {
-    // Strictly fail closed: never unlink existing coordinator locks from competing processes
-    return null;
-  }
+  // 3. Node POSIX flock CLI fallback (exact same kernel flock inode)
+  return await tryAcquireNodeFlockFallback(lockFile);
 }
 
-async function safeReleaseCoordinatorLock(lease: CoordinatorLease): Promise<void> {
-  if (lease.fsFile) {
-    try { await lease.fsFile.unlock(); } catch { /* ignore */ }
-    try { lease.fsFile.close(); } catch { /* ignore */ }
-    return;
-  }
-  if (lease.release) {
-    try { await lease.release(); } catch { /* ignore */ }
-    return;
-  }
-  try {
-    const content = await readFile(lease.filePath, "utf-8");
-    const info = JSON.parse(content) as CoordinatorLockInfo;
-    const myPid = typeof process !== "undefined" ? process.pid : 0;
-    if (info?.token === lease.token && info?.pid === myPid) {
-      await unlink(lease.filePath).catch(() => {});
-    }
-  } catch { /* ignore */ }
-}
-
-async function safeReleaseFileLock(lockFile: string, myToken: string): Promise<void> {
-  try {
-    const content = await readFile(lockFile, "utf-8");
-    const info = JSON.parse(content) as LockInfo;
-    const myPid = typeof process !== "undefined" ? process.pid : 0;
-    if (info?.token === myToken && info?.pid === myPid) {
-      await unlink(lockFile).catch(() => {});
-    }
-  } catch { /* ignore */ }
-}
-
-async function tryRecoverStaleLock(
+/**
+ * Acquires a kernel-enforced fixed-inode advisory lock on lockFile with bounded timeout.
+ * Never unlinks lockFile; process crash/SIGKILL releases the lock instantaneously in the kernel.
+ */
+export async function acquireOsFileLock(
   lockFile: string,
-  staleThresholdMs: number,
-  opts: LockOptions,
-): Promise<void> {
-  let inspectedInfo: LockInfo | null = null;
-  try {
-    const st = await stat(lockFile);
-    if (Date.now() - st.mtimeMs < staleThresholdMs) return;
-    const content = await readFile(lockFile, "utf-8");
-    if (content.trim() === "") return; // Fail closed on legacy empty lock (unknown creator)
-    inspectedInfo = JSON.parse(content);
-  } catch {
-    return; // Malformed or absent: fail closed
-  }
-
-  if (!inspectedInfo || typeof inspectedInfo.pid !== "number" || inspectedInfo.pid <= 0 || isPidAlive(inspectedInfo.pid)) {
-    return;
-  }
-
-  if (opts.onAfterStaleInspection) {
-    await opts.onAfterStaleInspection(inspectedInfo);
-  }
-
-  // Coordinate recovery across all processes to eliminate TOCTOU replacement races
-  const recoveryLockFile = `${lockFile}.recovery.lock`;
-  const coordinatorLease = await acquireRecoveryCoordinationLock(recoveryLockFile, opts);
-  if (!coordinatorLease) return;
-
-  try {
-    // Under coordination lock, safely recheck ownership of lockFile
-    let currentContent: string;
-    try {
-      currentContent = await readFile(lockFile, "utf-8");
-    } catch {
-      return; // Lock already cleaned up or released
-    }
-
-    const st = await stat(lockFile);
-    if (Date.now() - st.mtimeMs < staleThresholdMs) return; // Fresh lock replaced the old one
-
-    if (currentContent.trim() === "") return; // Legacy empty lock: fail closed
-
-    let currentInfo: LockInfo;
-    try {
-      currentInfo = JSON.parse(currentContent);
-    } catch {
-      return; // Fail closed on malformed
-    }
-
-    if (!currentInfo || typeof currentInfo.pid !== "number" || currentInfo.pid <= 0 || isPidAlive(currentInfo.pid)) {
-      return; // Lock owner is alive or unknown: do not touch!
-    }
-
-    if (inspectedInfo.token && currentInfo.token !== inspectedInfo.token) return; // Replaced
-    if (inspectedInfo.pid !== currentInfo.pid) return; // Replaced
-
-    await unlink(lockFile).catch(() => {});
-  } finally {
-    await safeReleaseCoordinatorLock(coordinatorLease);
-  }
-}
-
-async function acquireFileLock(
-  lockFile: string,
-  start: number,
-  timeoutMs: number,
-  staleThresholdMs: number,
-  opts: LockOptions,
-): Promise<string> {
-  const myPid = typeof process !== "undefined" ? process.pid : 0;
+  timeoutMs: number = 3000,
+): Promise<OsFileLockLease> {
+  const start = Date.now();
   while (true) {
-    const token = crypto.randomUUID();
-    const tmpFile = `${lockFile}.tmp.${myPid}.${token}`;
-    try {
-      if (opts.onBeforeMainLockMetadataWrite) {
-        await opts.onBeforeMainLockMetadataWrite();
-      }
-      const payload = JSON.stringify({ pid: myPid, token, createdAt: Date.now() });
-      await writeFile(tmpFile, payload);
-      if (opts.onBeforePublish) {
-        await opts.onBeforePublish();
-      }
-      await link(tmpFile, lockFile);
-      return token;
-    } catch (err: unknown) {
-      if ((err as { code?: string })?.code === "EEXIST") {
-        await tryRecoverStaleLock(lockFile, staleThresholdMs, opts);
-      }
-      if (Date.now() - start > timeoutMs) {
-        throw new Error(`Failed to acquire memory lock on ${lockFile} after ${timeoutMs}ms (lock contention)`);
-      }
-      const backoff = 20 + Math.floor(Math.random() * 20);
-      await new Promise((resolve) => setTimeout(resolve, backoff));
-    } finally {
-      await unlink(tmpFile).catch(() => {});
+    const lease = await tryAcquireOsLockOnce(lockFile);
+    if (lease) return lease;
+    if (Date.now() - start >= timeoutMs) {
+      throw new Error(`Failed to acquire memory lock on ${lockFile} after ${timeoutMs}ms (lock contention)`);
     }
+    const backoff = 15 + Math.floor(Math.random() * 15);
+    await new Promise((resolve) => setTimeout(resolve, backoff));
   }
+}
+
+export function isLockHeldInCurrentContext(dir: string): boolean {
+  const normalized = resolvePath(dir);
+  const currentHeld = heldLockDirs.getStore();
+  return Boolean(currentHeld && currentHeld.has(normalized));
 }
 
 export async function withLock<T>(
@@ -308,30 +338,62 @@ export async function withLock<T>(
   fn: () => Promise<T>,
   opts: LockOptions = {},
 ): Promise<T> {
-  const timeoutMs = opts.timeoutMs ?? 3000;
-  const staleThresholdMs = opts.staleThresholdMs ?? 5000;
+  const normalizedDir = resolvePath(dir);
+  const currentHeld = heldLockDirs.getStore();
+  if (currentHeld && currentHeld.has(normalizedDir)) {
+    return await fn();
+  }
 
-  // 1. In-process queue: ensures serialized execution within the same process
+  const timeoutMs = opts.timeoutMs ?? 3000;
+  const start = Date.now();
+
+  // 1. In-process FIFO queue: serializes coroutines within the same OS process
   let releaseInProcess: () => void = () => {};
-  const currentLock = inProcessLocks.get(dir) ?? Promise.resolve();
+  const currentLock = inProcessLocks.get(normalizedDir) ?? Promise.resolve();
   const lockAcquiredPromise = new Promise<void>((resolve) => {
     releaseInProcess = resolve;
   });
-  inProcessLocks.set(dir, currentLock.then(() => lockAcquiredPromise, () => lockAcquiredPromise));
-  await currentLock;
+  const chained = currentLock.then(() => lockAcquiredPromise, () => lockAcquiredPromise);
+  inProcessLocks.set(normalizedDir, chained);
 
-  // 2. Cross-process filesystem lock: unconditionally enforced inside try/finally
   const lockFile = join(dir, ".mm.lock");
-  let acquiredToken: string | null = null;
+  let waitTimer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      currentLock,
+      new Promise<never>((_, reject) => {
+        waitTimer = setTimeout(() => {
+          reject(new Error(`Failed to acquire memory lock on ${lockFile} after ${timeoutMs}ms (lock contention)`));
+        }, timeoutMs);
+      }),
+    ]);
+  } catch (err) {
+    releaseInProcess();
+    if (inProcessLocks.get(normalizedDir) === chained) {
+      inProcessLocks.delete(normalizedDir);
+    }
+    throw err;
+  } finally {
+    if (waitTimer !== undefined) clearTimeout(waitTimer);
+  }
+
+  // 2. Cross-process kernel advisory flock on fixed-inode .mm.lock
+  let lease: OsFileLockLease | null = null;
+  const nextHeld = new Set(currentHeld);
+  nextHeld.add(normalizedDir);
 
   try {
     await mkdir(dir, { recursive: true });
-    acquiredToken = await acquireFileLock(lockFile, Date.now(), timeoutMs, staleThresholdMs, opts);
-    return await fn();
+    const remainingMs = Math.max(20, timeoutMs - (Date.now() - start));
+    lease = await acquireOsFileLock(lockFile, remainingMs);
+    return await heldLockDirs.run(nextHeld, fn);
   } finally {
-    if (acquiredToken) {
-      await safeReleaseFileLock(lockFile, acquiredToken);
+    if (lease) {
+      await lease.release();
     }
     releaseInProcess();
+    if (inProcessLocks.get(normalizedDir) === chained) {
+      inProcessLocks.delete(normalizedDir);
+    }
   }
 }

@@ -10,6 +10,7 @@ import type {
   LifecycleTransition,
 } from "./types.ts";
 import { encodeTokens, decodeTokens, packTokens, unpackTokens } from "./tok.ts";
+import { getMmAddon } from "./mm_native.ts";
 
 export const HTOK_MAGIC = 0x48544f4b;
 export const HTOK_VERSION = 4;
@@ -81,6 +82,7 @@ export const FIELD_NAME_TO_ID = new Map<string, number>([
   ["ep_pr", 26],
   ["ep_ap", 27],
   ["standing", 28],
+  ["constr", 29],
 ]);
 
 export const FIELD_ID_TO_NAME = new Map<number, string>(
@@ -377,6 +379,12 @@ export function encodeHtokPayload(date: string, envelope: MemoryEnvelope, versio
     fields.push(tokField("tags", envelope.tags.join("\n")));
   }
 
+  // Constraints / Restrictions
+  const effectiveConstraints = envelope.constraints ?? envelope.episode?.constraints;
+  if (effectiveConstraints && effectiveConstraints.length > 0) {
+    fields.push(tokField("constr", effectiveConstraints.join("\n")));
+  }
+
   // Context fields
   if (envelope.context) {
     if (envelope.context.project) fields.push(tokField("ctx_proj", envelope.context.project));
@@ -631,6 +639,17 @@ export function binaryStringToBytes(s: string): Uint8Array {
 }
 
 export function decodeHtokPayload(raw: string | Uint8Array): { date: string; envelope: MemoryEnvelope } {
+  if (typeof raw === "string" && raw.includes("\ufffd")) {
+    return {
+      date: "",
+      envelope: {
+        level: "L0",
+        type: "episode",
+        lifecycle: "contradicted",
+        summary: "[Corrupted payload: UTF-8 mangled HTOK]",
+      },
+    };
+  }
   const bytes = typeof raw === "string" ? binaryStringToBytes(raw) : raw;
 
   if (bytes.length < 8) {
@@ -736,12 +755,13 @@ export function decodeHtokPayload(raw: string | Uint8Array): { date: string; env
           if (fieldData.length >= 2) {
             const hCount = hView.getUint16(hOff, true); hOff += 2;
             history = [];
-            for (let i = 0; i < hCount && hOff < fieldData.length; i++) {
+            for (let i = 0; i < hCount && hOff + 12 <= fieldData.length; i++) {
               const from = U8_TO_LIFECYCLE[fieldData[hOff++]] ?? "observed";
               const to = U8_TO_LIFECYCLE[fieldData[hOff++]] ?? "supported";
               const hTs = hView.getUint32(hOff, true); hOff += 4;
               const evRef = hView.getUint32(hOff, true); hOff += 4;
               const rLen = hView.getUint16(hOff, true); hOff += 2;
+              if (hOff + rLen > fieldData.length) break;
               const rBytes = fieldData.subarray(hOff, hOff + rLen);
               const reasonToks = unpackTokens(rBytes);
               const reason = decodeTokens(reasonToks);
@@ -820,12 +840,13 @@ export function decodeHtokPayload(raw: string | Uint8Array): { date: string; env
           if (fieldData.length >= 2) {
             const hCount = hView.getUint16(hOff, true); hOff += 2;
             history = [];
-            for (let i = 0; i < hCount && hOff < fieldData.length; i++) {
+            for (let i = 0; i < hCount && hOff + 12 <= fieldData.length; i++) {
               const from = U8_TO_LIFECYCLE[fieldData[hOff++]] ?? "observed";
               const to = U8_TO_LIFECYCLE[fieldData[hOff++]] ?? "supported";
               const hTs = hView.getUint32(hOff, true); hOff += 4;
               const evRef = hView.getUint32(hOff, true); hOff += 4;
               const rLen = hView.getUint16(hOff, true); hOff += 2;
+              if (hOff + rLen > fieldData.length) break;
               const rBytes = fieldData.subarray(hOff, hOff + rLen);
               const reasonToks = unpackTokens(rBytes);
               const reason = decodeTokens(reasonToks);
@@ -935,6 +956,7 @@ export function decodeHtokPayload(raw: string | Uint8Array): { date: string; env
   }
 
   let tags: string[] | undefined = has("tags") ? getStr("tags").split("\n").filter(Boolean) : undefined;
+  const constraints: string[] | undefined = has("constr") ? getStr("constr").split("\n").filter(Boolean) : undefined;
 
   let context: MemoryContext | undefined;
   if (has("ctx_proj") || has("ctx_sub") || has("ctx_mod") || has("ctx_path") || has("ctx_subj") || has("ctx_grid")) {
@@ -1073,6 +1095,7 @@ export function decodeHtokPayload(raw: string | Uint8Array): { date: string; env
       supersedes,
       supersededBy,
       tags,
+      constraints,
       context,
       episode,
       utility,
@@ -1087,6 +1110,9 @@ export function isCleanSummaryText(text?: string): boolean {
   if (!text || typeof text !== "string") return false;
   const trimmed = text.trim();
   if (trimmed.length === 0) return false;
+  if (trimmed.includes("\0")) return false;
+  const addon = getMmAddon();
+  if (addon && !addon.isCleanSummaryText(trimmed)) return false;
   if (trimmed.includes("\uFFFD")) return false; // Replacement character from invalid UTF-8
   if (trimmed.startsWith("[Corrupted payload")) return false;
 
@@ -1238,4 +1264,17 @@ export function decodePayload(raw: string | Uint8Array): { date: string; envelop
       summary: text,
     },
   };
+}
+
+/**
+ * Byte-exact decode helper for corm result objects ({ stdout, stdoutBytes?, stderr, code }).
+ * Prefers raw Uint8Array (stdoutBytes) to avoid lossy UTF-8 decodes and trailing-trim corruption
+ * of binary HTOK payloads.
+ */
+export function decodeResult(res: { stdout?: string; stdoutBytes?: Uint8Array }): { date: string; envelope: MemoryEnvelope } {
+  if (res.stdoutBytes && res.stdoutBytes.length > 0) {
+    return decodePayload(res.stdoutBytes);
+  }
+  const text = (res.stdout ?? "").trim();
+  return decodePayload(text);
 }

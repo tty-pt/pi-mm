@@ -3,11 +3,16 @@ import { installSessionHooks, persistConversationalMemory } from "./hooks/events
 import { checkMmHealth } from "./judge/adapter.ts";
 import { readMmConfig, describeCapabilities, sepalConfigured } from "./config.ts";
 import { buildMemoryOverview } from "./tools/overview.ts";
+import { describeConsolidationPipeline } from "./tools/pipeline_status.ts";
+import { readConsolidationJournal } from "./tools/consolidation_journal.ts";
 import { filespecFor, buildListInvocation, embedEnv } from "./corm.ts";
 import { parseBareRefs } from "./resolve.ts";
 import { existsSync, statSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { findSepalLib, ensureAuren, getBootstrapState, findUserConfig, serverLogPath, MODEL_CATALOG, DOCS_SEPAL, DOCS_PIMM_PREREQUISITES } from "./auren.ts";
+import { getMmAddon, isMmNativeAvailable } from "./mm_native.ts";
+
+export { getMmAddon, isMmNativeAvailable };
 
 export interface MmReportData {
   title: string;
@@ -142,8 +147,17 @@ async function runDoctorReport(
     const ver = rep.version ? `${rep.version} (${rep.source})` : "not installed";
     lines.push(`  ${symbol} ${rep.name.padEnd(11)}: ${ver} (requires >= ${rep.minRequired})`);
   }
+  lines.push(
+    isMmNativeAvailable()
+      ? "[✓] Native libmm N-API Addon: Active in-process (@tty-pt/mm)"
+      : "[-] Native libmm N-API Addon: Fallback (JS)",
+  );
 
   lines.push(`[-] Pipeline: ${describeCapabilities(cfg)}`);
+  try {
+    const journal = await readConsolidationJournal(resolveMemDir(targetCwd, cfg.memDir));
+    lines.push(...describeConsolidationPipeline(cfg, journal, new Date()));
+  } catch { /* journal unreadable: reported elsewhere */ }
   const keywords = cfg.captureKeywords && cfg.captureKeywords.length > 0
     ? cfg.captureKeywords
     : (cfg.captureKeyword ? [cfg.captureKeyword] : ["@remember", "@memory", "remember:", "note:"]);
@@ -236,6 +250,21 @@ async function runDoctorReport(
   } else {
     lines.push(`[-] Total Indexed Records: 0 (starts fresh on first store)`);
   }
+
+  // Codebase Graph Index status
+  try {
+    const { getCodeInstances } = await import("./code/manager.ts");
+    const { getLoreBindings, verifyLoreBindingsForSymbols } = await import("./code/lore_binding.ts");
+    const codeInst = getCodeInstances({ projectRoot: targetCwd });
+    const stats = codeInst.store.getStats();
+    lines.push(`[✓] Codebase Graph Index: ${stats.files} files, ${stats.symbols} symbols, ${stats.callEdges} call edges`);
+    const bindings = getLoreBindings(codeInst.store.indexDir);
+    if (bindings.length > 0) {
+      const checks = verifyLoreBindingsForSymbols(codeInst.store, []);
+      const staleCount = checks.filter((c) => c.status === "stale_suspect").length;
+      lines.push(`[✓] Code-to-Lore Bindings: ${bindings.length} bound memory invariants (${staleCount} stale_suspect)`);
+    }
+  } catch { /* ignore */ }
 
   // Zero-config diagnostics: config, models, daemon log, actionable notices
   const uCfg = findUserConfig({ cwd: targetCwd });

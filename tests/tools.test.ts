@@ -11,8 +11,8 @@ function check(cond: boolean, msg: string): void {
 }
 
 const CWD = await Deno.makeTempDir({ prefix: "mm-tools-cwd-" });
-const FS = filespecFor(join(CWD, ".pi", "mm"));
-const FS_SEPAL = filespecFor(join(CWD, ".pi", "mm"), true);
+const FS = filespecFor(join(CWD, ".mm"));
+const FS_SEPAL = filespecFor(join(CWD, ".mm"), true);
 
 function now(): Date {
   return new Date("2026-09-15T10:00:00");
@@ -20,7 +20,7 @@ function now(): Date {
 
 function env(runner: CormRunner, cfg: Partial<MmConfig> = {}): ToolEnv {
   try { Deno.removeSync(join(CWD, ".ref_seq")); } catch { /* ignore */ }
-  try { Deno.removeSync(join(CWD, ".pi", "mm", ".ref_seq")); } catch { /* ignore */ }
+  try { Deno.removeSync(join(CWD, ".mm", ".ref_seq")); } catch { /* ignore */ }
   return {
     cwd: CWD,
     runner,

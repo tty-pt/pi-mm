@@ -17,6 +17,7 @@ function now(): Date {
 
 function env(runner: CormRunner, cfg: Partial<MmConfig> = {}): ToolEnv {
   try { Deno.removeSync(join(CWD, ".ref_seq")); } catch { /* ignore */ }
+  try { Deno.removeSync(join(CWD, ".mm", ".ref_seq")); } catch { /* ignore */ }
   try { Deno.removeSync(join(CWD, ".pi", "mm", ".ref_seq")); } catch { /* ignore */ }
   return {
     cwd: CWD,

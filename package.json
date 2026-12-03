@@ -1,6 +1,6 @@
 {
   "name": "@tty-pt/pi-mm",
-  "version": "0.6.0",
+  "version": "0.9.1",
   "description": "Memory Mipmaps extension for Pi Coding Agent — persistent, hierarchical recall with automatic bounded context injection and streamlined memory_recall, memory_record, memory_review tools.",
   "keywords": [
     "pi-package",
@@ -10,7 +10,7 @@
     "corm"
   ],
   "license": "BSD-2-Clause",
-  "author": "quirinpa",
+  "author": "Paulo Quirino <quirinpa@gmail.com>",
   "homepage": "https://github.com/tty-pt/pi-mm",
   "repository": {
     "type": "git",
@@ -44,15 +44,32 @@
     "test:playbook": "bash scripts/test-bootstrap-playbook.sh",
     "zip": "deno run --allow-all scripts/zip_bundle.ts"
   },
+  "dependencies": {
+    "@tty-pt/axil": "^1.10.0",
+    "@tty-pt/auren": "^1.6.4",
+    "@tty-pt/stele": "^1.10.0",
+    "@tty-pt/corm": "^2.5.3",
+    "@tty-pt/joint": "^1.8.2",
+    "@tty-pt/lemma": "^1.4.3",
+    "@tty-pt/sepal": "^1.5.3",
+    "@tty-pt/islet": "^1.7.2",
+    "@tty-pt/mm": "^1.1.1"
+  },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
     "@earendil-works/pi-agent-core": "*",
     "@earendil-works/pi-coding-agent": "*"
   },
   "peerDependenciesMeta": {
-    "@earendil-works/pi-ai": { "optional": true },
-    "@earendil-works/pi-agent-core": { "optional": true },
-    "@earendil-works/pi-coding-agent": { "optional": true }
+    "@earendil-works/pi-ai": {
+      "optional": true
+    },
+    "@earendil-works/pi-agent-core": {
+      "optional": true
+    },
+    "@earendil-works/pi-coding-agent": {
+      "optional": true
+    }
   },
   "pi": {
     "image": "cover.png",

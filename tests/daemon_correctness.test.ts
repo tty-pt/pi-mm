@@ -176,14 +176,15 @@ Deno.test("regression 3: database lease guard blocks CLI mutation while active a
 });
 
 Deno.test("regression 4: startup coordination aborts on prolonged .mm.lock contention", async () => {
+  const { acquireOsFileLock } = await import("../src/lock.ts");
   const tmpDir = Deno.makeTempDirSync({ prefix: "cormd-startup-contention-" });
   const sockPath = join(tmpDir, "cormd.sock");
   const dbPath = join(tmpDir, "mem.db");
   const fspec = `${dbPath}@joint,lemma:a:s`;
   const mmLockPath = join(tmpDir, ".mm.lock");
 
-  // Create an active .mm.lock holding current process pid
-  writeFileSync(mmLockPath, JSON.stringify({ pid: Deno.pid, token: "test-token", createdAt: Date.now() }));
+  // Hold a real kernel flock on .mm.lock (simulating an active standalone writer)
+  const lease = await acquireOsFileLock(mmLockPath, 500);
 
   const env: Record<string, string> = {
     ...Deno.env.toObject(),
@@ -191,22 +192,23 @@ Deno.test("regression 4: startup coordination aborts on prolonged .mm.lock conte
     LD_LIBRARY_PATH: `${home}/.local/lib:/usr/lib:${Deno.env.get("LD_LIBRARY_PATH") ?? ""}`,
   };
 
-  // Launch cormd - should poll .mm.lock and timeout after 2 seconds
-  const start = Date.now();
-  const res = await new Promise<{ code: number; stderr: string }>((resolve) => {
-    const c = spawn(cormdBin, ["-d", fspec, "-s", sockPath], { env });
-    let err = "";
-    c.stderr?.on("data", (d) => err += d);
-    c.on("close", (code) => resolve({ code: code ?? 0, stderr: err }));
-  });
-  const duration = Date.now() - start;
-
   try {
+    // Launch cormd - should wait on .mm.lock flock and timeout after 2 seconds
+    const start = Date.now();
+    const res = await new Promise<{ code: number; stderr: string }>((resolve) => {
+      const c = spawn(cormdBin, ["-d", fspec, "-s", sockPath], { env });
+      let err = "";
+      c.stderr?.on("data", (d) => err += d);
+      c.on("close", (code) => resolve({ code: code ?? 0, stderr: err }));
+    });
+    const duration = Date.now() - start;
+
     // Verified: duration >= 1900ms (timed out) and return code is failure!
     assert.ok(duration >= 1900, `Expected contention wait >= 1900ms, got ${duration}ms`);
     assert.strictEqual(res.code, 1);
     assert.strictEqual(res.stderr.includes("startup aborted"), true);
   } finally {
+    await lease.release();
     try { Deno.removeSync(tmpDir, { recursive: true }); } catch { /* ignore */ }
   }
 });

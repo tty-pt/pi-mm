@@ -16,8 +16,10 @@ function now(): Date {
 
 function env(runner: CormRunner, cfg: Partial<MmConfig> = {}, fetchFn?: typeof fetch): ToolEnv {
   try { Deno.removeSync(join(CWD, ".ref_seq")); } catch { /* ignore */ }
+  try { Deno.removeSync(join(CWD, ".mm", ".ref_seq")); } catch { /* ignore */ }
   try { Deno.removeSync(join(CWD, ".pi", "mm", ".ref_seq")); } catch { /* ignore */ }
   try { Deno.removeSync(join(CWD, ".consolidation.json")); } catch { /* ignore */ }
+  try { Deno.removeSync(join(CWD, ".mm", ".consolidation.json")); } catch { /* ignore */ }
   try { Deno.removeSync(join(CWD, ".pi", "mm", ".consolidation.json")); } catch { /* ignore */ }
   return {
     cwd: CWD,

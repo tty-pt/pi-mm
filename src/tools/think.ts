@@ -1,10 +1,10 @@
 import type { PiCtx, PiToolSpec } from "../hooks/events.ts";
 import type { EnvSource } from "./index.ts";
 import { axisPath, memDir, exportDetail, sepalConfigured } from "./index.ts";
-import { filespecFor, buildGetInvocation, embedEnv } from "../corm.ts";
+import { filespecFor, buildGetInvocation, embedEnv, isCormNotFound } from "../corm.ts";
 import { isNumericRef } from "../resolve.ts";
 import { scanTopRef } from "./scan.ts";
-import { decodePayload, splitRawPayload } from "../payload.ts";
+import { decodeResult, splitRawPayload } from "../payload.ts";
 
 export { splitRawPayload as splitPayload };
 
@@ -37,12 +37,12 @@ export function makeThinkTool(envSource: EnvSource): PiToolSpec {
 
         const embed = sepalConfigured(env.cfg);
         const result = await env.runner.run(buildGetInvocation(bin, filespecFor(memDir(env), embed), ref, axisPath(env), memDir(env), embedEnv(env.cfg)));
-        const payload = result.code === 0 ? result.stdout.trim() : "";
-        if (payload === "") {
+        if (isCormNotFound(result)) {
           return { content: [{ type: "text", text: `mm think: ref ${ref} returned nothing` }], details: { ref, error: "empty-get" } };
         }
 
-        const { date, envelope } = decodePayload(payload);
+        const payload = result.stdout.trim();
+        const { date, envelope } = decodeResult(result);
         const extract = typeof params["extract"] === "string" ? params["extract"] : "whole";
         const detail: Record<string, unknown> = { ref, date };
 

@@ -3,7 +3,8 @@ import { levelWindow, type JointWindow } from "./window.ts";
 import type { MmConfig } from "./config.ts";
 import { isDaemonLockHeld, resolveLockPath } from "./daemon.ts";
 
-export { DaemonCormRunner, DaemonCormRunner as DaemonQmapRunner, isDaemonLockHeld, resolveLockPath } from "./daemon.ts";
+export { DaemonCormRunner, DaemonCormRunner as DaemonQmapRunner, isDaemonLockHeld, resolveLockPath, stopDaemon, stopDaemonForFilespec, getTrackedDaemonPid, isTrackedDaemonAlive, cleanupAllTrackedDaemons } from "./daemon.ts";
+export { NativeAddonCormRunner, loadCormAddonModule } from "./napi_runner.ts";
 
 export const FILESPEC = "mem.db@joint,lemma:a:b";
 export const SEPAL_MIN_SIM = 0.2;
@@ -75,7 +76,7 @@ export class ShellCormRunner implements CormRunner {
     }
     return this.exec(invocation.command, execArgs, {
       cwd: invocation.cwd,
-      env: invocation.env,
+      env: { CORM_QUIET: "1", ...invocation.env },
       stdin: invocation.payloadBytes,
     });
   }
@@ -197,6 +198,19 @@ export function buildGetInvocation(
   const inv = base(bin, axisLibPath, memDir, extraEnv);
   inv.args = ["-r", "-g", String(ref), filespec];
   return inv;
+}
+
+export function isCormNotFound(res: { code: number; stdout?: string; stdoutBytes?: Uint8Array }): boolean {
+  if (res.code !== 0) return true;
+  if (res.stdoutBytes && res.stdoutBytes.length > 0) {
+    if (res.stdoutBytes.length <= 4) {
+      const s = new TextDecoder().decode(res.stdoutBytes).trim();
+      return s === "" || s === "-1";
+    }
+    return false;
+  }
+  const s = (res.stdout ?? "").trim();
+  return s === "" || s === "-1";
 }
 
 export function buildForgetInvocation(

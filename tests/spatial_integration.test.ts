@@ -46,6 +46,7 @@ Deno.test({
       const dec = new TextDecoder();
       return {
         stdout: dec.decode(out.stdout),
+        stdoutBytes: out.stdout,
         stderr: dec.decode(out.stderr),
         code: out.code,
       };

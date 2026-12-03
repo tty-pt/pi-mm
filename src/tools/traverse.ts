@@ -1,8 +1,10 @@
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import type { PiCtx, PiToolSpec } from "../hooks/events.ts";
 import type { EnvSource, ToolEnv } from "./index.ts";
 import { axisPath, memDir, sepalConfigured } from "./index.ts";
-import { filespecFor, buildGetInvocation, buildListInvocation, embedEnv } from "../corm.ts";
-import { decodePayload } from "../payload.ts";
+import { filespecFor, buildGetInvocation, buildListInvocation, embedEnv, isCormNotFound } from "../corm.ts";
+import { decodeResult } from "../payload.ts";
 import { parseBareRefs } from "../resolve.ts";
 import type { MemoryEnvelope, MipmapLevel, LifecycleState, EpisodeRecord } from "../types.ts";
 
@@ -29,8 +31,34 @@ export async function fetchEnvelope(
 ): Promise<{ date: string; envelope: MemoryEnvelope } | null> {
   const bin = env.cfg.cormBin;
   const res = await env.runner.run(buildGetInvocation(bin, fspec, ref, axes, cwd, eEnv));
-  if (res.code !== 0 || !res.stdout.trim()) return null;
-  return decodePayload(res.stdout.trim());
+  if (isCormNotFound(res)) return null;
+  return decodeResult(res);
+}
+
+export function lookupStandingDirective(cwd: string, ref: number): { date: string; envelope: MemoryEnvelope; fromDirectivesFile: true } | null {
+  try {
+    const file = join(cwd, "standing_directives.json");
+    if (!existsSync(file)) return null;
+    const raw = JSON.parse(readFileSync(file, "utf-8"));
+    if (!Array.isArray(raw)) return null;
+    const hit = raw.find((d) => d && d.ref === ref && typeof d.summary === "string");
+    if (!hit) return null;
+    return {
+      date: "",
+      fromDirectivesFile: true,
+      envelope: {
+        level: "L2",
+        type: "invariant",
+        lifecycle: "supported",
+        summary: hit.summary,
+        standing: true,
+        isAnchor: true,
+        context: (hit.project || hit.subsystem) ? { project: hit.project, subsystem: hit.subsystem } : undefined,
+      },
+    };
+  } catch {
+    return null;
+  }
 }
 
 export async function traverseDown(
@@ -161,8 +189,8 @@ export function makeTraverseTool(envSource: EnvSource): PiToolSpec {
           return { content: [{ type: "text", text: "mm unavailable: corm binary not found" }], details: { error: "no-corm" } };
         }
 
-        const embed = sepalConfigured(env.cfg);
         const cwd = memDir(env);
+        const embed = sepalConfigured(env.cfg);
         const fspec = filespecFor(cwd, embed);
         const axes = axisPath(env);
         const eEnv = embedEnv(env.cfg);

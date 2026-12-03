@@ -259,9 +259,14 @@ Deno.test("validation 4: genuine multi-process concurrent startup coordinates sa
   const fspec = `${dbPath}@joint,lemma:a:s`;
 
   try {
-    // Spawn 3 independent external OS processes concurrently attempting ensureDaemon
+    // Spawn 3 independent external OS processes concurrently attempting ensureDaemon.
+    // Note: src/daemon.ts cleans up any cormd it spawned on process exit, so each
+    // worker records the active .cormd.lock state while alive and holds briefly so
+    // all 3 peers coordinate onto the same live daemon instance.
     const daemonModule = new URL("../src/daemon.ts", import.meta.url).pathname;
+    const lockPath = join(tmpDir, ".cormd.lock");
     const workerScript = `
+      import { existsSync, readFileSync } from "node:fs";
       import { ensureDaemon } from "${daemonModule}";
       const sock = await ensureDaemon({
         cormdBin: "${cormdBin}",
@@ -271,36 +276,38 @@ Deno.test("validation 4: genuine multi-process concurrent startup coordinates sa
         cwd: "${tmpDir}",
         timeoutMs: 5000,
       });
-      console.log("READY:" + sock);
+      const lock = existsSync("${lockPath}") ? JSON.parse(readFileSync("${lockPath}", "utf-8")) : null;
+      console.log("READY:" + sock + "|PID:" + (lock?.pid ?? "none") + "|OWNER:" + (lock?.owner ?? "none"));
+      await new Promise((r) => setTimeout(r, 400));
     `;
 
-    const runProcess = (): Promise<{ code: number; stdout: string }> => {
+    const runProcess = (): Promise<{ code: number; stdout: string; stderr: string }> => {
       return new Promise((resolve) => {
-        const p = spawn("deno", ["eval", "--allow-all", "--sloppy-imports", workerScript], {
+        const p = spawn("deno", ["eval", "--sloppy-imports", "--node-modules-dir=none", workerScript], {
           cwd: tmpDir,
           env: { ...process.env, CORM_AXIS_PATH: cormAxisPath },
         });
         let stdout = "";
+        let stderr = "";
         p.stdout?.on("data", (d) => { stdout += d.toString(); });
-        p.on("close", (code) => resolve({ code: code ?? 0, stdout }));
+        p.stderr?.on("data", (d) => { stderr += d.toString(); });
+        p.on("close", (code) => resolve({ code: code ?? 0, stdout, stderr }));
       });
     };
 
     const results = await Promise.all([runProcess(), runProcess(), runProcess()]);
 
+    const observedPids = new Set<string>();
     for (const r of results) {
-      assert.strictEqual(r.code, 0, `Process failed: ${r.stdout}`);
-      assert.strictEqual(r.stdout.includes(`READY:${sockPath}`), true);
+      assert.strictEqual(r.code, 0, `Process failed: ${r.stdout} ${r.stderr}`);
+      assert.strictEqual(r.stdout.includes(`READY:${sockPath}`), true, `Missing READY: ${r.stdout}`);
+      const m = r.stdout.match(/\|PID:(\d+)\|OWNER:daemon/);
+      assert.ok(m, `Expected active daemon lock in worker output: ${r.stdout}`);
+      observedPids.add(m[1]);
     }
 
-    // Verify exactly one daemon owns .cormd.lock
-    const lockPath = join(tmpDir, ".cormd.lock");
-    assert.strictEqual(existsSync(lockPath), true);
-    const lockData = JSON.parse(readFileSync(lockPath, "utf-8"));
-    assert.strictEqual(lockData.owner, "daemon");
-
-    // Clean up
-    process.kill(lockData.pid, "SIGTERM");
+    // All 3 independent processes must coordinate onto the exact same daemon PID
+    assert.strictEqual(observedPids.size, 1, `Expected 1 shared daemon PID, saw ${[...observedPids].join(",")}`);
   } finally {
     try { rmSync(tmpDir, { recursive: true }); } catch { /* ignore */ }
   }
