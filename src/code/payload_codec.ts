@@ -41,6 +41,7 @@ export function isTestOrMockRelPath(filePath: string): boolean {
   );
 }
 
+const ALLOWED_ROOT_DOTDIRS = new Set([".pi", ".business"]);
 const ALLOWED_PI_SUBDIRS = new Set(["extensions", "skills"]);
 
 const ROOT_DIR_PRIORITY: Record<string, number> = {
@@ -52,9 +53,10 @@ const ROOT_DIR_PRIORITY: Record<string, number> = {
   packages: 6,
   ".pi": 7,
   scripts: 8,
-  tests: 9,
-  external: 10,
-  docs: 11,
+  ".business": 9,
+  tests: 10,
+  external: 11,
+  docs: 12,
 };
 
 const CODE_EXTENSIONS = new Set([
@@ -168,7 +170,7 @@ function walkSourceDir(rootDir: string, dir: string, maxFiles: number, results: 
   });
   for (const entry of entries) {
     if (results.length >= maxFiles) break;
-    if (entry.name.startsWith(".") && !(isRoot && entry.name === ".pi")) continue;
+    if (entry.name.startsWith(".") && !(isRoot && ALLOWED_ROOT_DOTDIRS.has(entry.name))) continue;
     if (relDir === ".pi" && !ALLOWED_PI_SUBDIRS.has(entry.name)) continue;
     const fullPath = join(dir, entry.name);
     const kind = resolveEntryKind(fullPath, entry);

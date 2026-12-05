@@ -1,9 +1,10 @@
 import assert from "node:assert";
 import { join } from "node:path";
-import { writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { CodeStore } from "../src/code/store.ts";
 import { CodeRecallEngine } from "../src/code/recall.ts";
-import { detectWorktreeChangesImpact, parseUnifiedDiffHunks, traceSymbolPath } from "../src/code/graph.ts";
+import { collectWorktreeDiffText, detectWorktreeChangesImpact, parseUnifiedDiffHunks, traceSymbolPath } from "../src/code/graph.ts";
+import { collectProjectSourceFiles } from "../src/code/payload_codec.ts";
 
 Deno.test("code_store_and_graph: incremental indexing, call graph trace, overview, diff impact, and fail-closed symbol read", async () => {
   const tmpDir = await Deno.makeTempDir({ prefix: "mm-code-graph-test-" });
@@ -468,4 +469,91 @@ Deno.test("code_store_and_graph: Feature 3 Interactive Ambiguity Resolution rank
     await Deno.remove(tmpDir, { recursive: true });
   }
 });
+
+Deno.test("code_store_and_graph: optional root .business workspace is indexed while other hidden dirs stay ignored", async () => {
+  const tmpDir = await Deno.makeTempDir({ prefix: "mm-business-walk-test-" });
+  try {
+    mkdirSync(join(tmpDir, "mods/demo"), { recursive: true });
+    mkdirSync(join(tmpDir, ".business/sdk/src"), { recursive: true });
+    mkdirSync(join(tmpDir, ".business/sdk/build"), { recursive: true });
+    mkdirSync(join(tmpDir, ".business/.hidden"), { recursive: true });
+    mkdirSync(join(tmpDir, ".secret"), { recursive: true });
+
+    writeFileSync(join(tmpDir, "mods/demo/app.c"), "int main(void) { return 0; }\n", "utf-8");
+    writeFileSync(join(tmpDir, ".business/sdk/src/api.c"), "int sdk_init(void) { return 1; }\n", "utf-8");
+    writeFileSync(join(tmpDir, ".business/sdk/build/gen.c"), "int ignored_build(void) { return 0; }\n", "utf-8");
+    writeFileSync(join(tmpDir, ".business/.hidden/skip.c"), "int ignored_dot(void) { return 0; }\n", "utf-8");
+    writeFileSync(join(tmpDir, ".secret/skip.c"), "int ignored_root_dot(void) { return 0; }\n", "utf-8");
+
+    const files = collectProjectSourceFiles(tmpDir, 100);
+    assert.ok(files.includes("mods/demo/app.c"), "root project source file must be indexed");
+    assert.ok(files.includes(".business/sdk/src/api.c"), "optional root .business source file must be indexed");
+    assert.ok(!files.includes(".business/sdk/build/gen.c"), "build/ inside .business must stay ignored");
+    assert.ok(!files.includes(".business/.hidden/skip.c"), "nested dot-dirs inside .business must stay ignored");
+    assert.ok(!files.includes(".secret/skip.c"), "other root dot-dirs must stay ignored");
+  } finally {
+    await Deno.remove(tmpDir, { recursive: true });
+  }
+});
+
+Deno.test("code_store_and_graph: collectWorktreeDiffText expands nested depth-2 submodules under .business", async () => {
+  const mockStore = {
+    projectRoot: "/repo",
+    getAllFiles: () => [{ filePath: ".business/submod/src/srv.c" }],
+    runner: {
+      run: ({ cwd, args }: { command: string; args: string[]; env: Record<string, string>; cwd?: string }) => {
+        if (cwd === "/repo" && args[1] === "HEAD") {
+          return Promise.resolve({
+            code: 0,
+            stdout: [
+              "diff --git a/.business b/.business",
+              "--- a/.business",
+              "+++ b/.business",
+              "@@ -1 +1 @@",
+              "-Subproject commit 1111111111111111111111111111111111111111",
+              "+Subproject commit 2222222222222222222222222222222222222222-dirty",
+            ].join("\n"),
+            stderr: "",
+          });
+        }
+        if (cwd === "/repo/.business") {
+          return Promise.resolve({
+            code: 0,
+            stdout: [
+              "diff --git a/submod b/submod",
+              "--- a/submod",
+              "+++ b/submod",
+              "@@ -1 +1 @@",
+              "-Subproject commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "+Subproject commit bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-dirty",
+            ].join("\n"),
+            stderr: "",
+          });
+        }
+        if (cwd === "/repo/.business/submod") {
+          return Promise.resolve({
+            code: 0,
+            stdout: [
+              "diff --git a/src/srv.c b/src/srv.c",
+              "--- a/src/srv.c",
+              "+++ b/src/srv.c",
+              "@@ -10,0 +11,2 @@",
+              "+if (ok) return 0;",
+            ].join("\n"),
+            stderr: "",
+          });
+        }
+        return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+      },
+    },
+  } as unknown as CodeStore;
+
+  const combined = await collectWorktreeDiffText(mockStore);
+  const hunks = parseUnifiedDiffHunks(combined);
+  assert.ok(
+    hunks.some((h) => h.filePath === ".business/submod/src/srv.c" && h.startLine === 11),
+    "nested depth-2 submodule hunk must be rewritten with .business/submod/ prefix",
+  );
+});
+
 

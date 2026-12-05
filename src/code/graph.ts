@@ -478,6 +478,53 @@ export function parseUnifiedDiffHunks(diffText: string): CodeDiffHunk[] {
   return hunks;
 }
 
+function extractSubmoduleBaseRefs(diffText: string): Map<string, string> {
+  const subBaseByPath = new Map<string, string>();
+  let candidate = "";
+  for (const raw of diffText.split("\n")) {
+    const line = raw.trim();
+    if (line.startsWith("+++ b/")) candidate = normalizeRelPath(line.slice(6).trim());
+    else if (candidate && isSubprojectCommitLine(line)) {
+      if (line.startsWith("-Subproject commit ")) {
+        subBaseByPath.set(candidate, line.slice("-Subproject commit ".length).trim());
+      } else if (!subBaseByPath.has(candidate)) {
+        subBaseByPath.set(candidate, "HEAD");
+      }
+    }
+  }
+  return subBaseByPath;
+}
+
+async function expandSubmoduleDiffs(
+  store: CodeStore,
+  relPrefix: string,
+  diffText: string,
+  indexedFiles: Array<{ filePath: string }>,
+  parts: string[],
+  depth: number,
+  maxDepth: number,
+): Promise<void> {
+  if (depth >= maxDepth) return;
+  const subBaseByPath = extractSubmoduleBaseRefs(diffText);
+  if (subBaseByPath.size === 0) return;
+  for (const [sub, baseRef] of subBaseByPath.entries()) {
+    const fullSub = relPrefix ? `${relPrefix}/${sub}` : sub;
+    const prefix = `${fullSub}/`;
+    if (!indexedFiles.some((f) => f.filePath.startsWith(prefix))) continue;
+    const subRes = await store.runner.run({
+      command: "git", args: ["diff", baseRef, "--unified=0"], env: {}, cwd: `${store.projectRoot}/${fullSub}`,
+    });
+    if (subRes.code === 0 && subRes.stdout.trim()) {
+      const rewritten = subRes.stdout
+        .split("\n")
+        .map((l) => (l.startsWith("+++ b/") ? `+++ b/${fullSub}/${normalizeRelPath(l.slice(6).trim())}` : l))
+        .join("\n");
+      parts.push(rewritten);
+      await expandSubmoduleDiffs(store, fullSub, subRes.stdout, indexedFiles, parts, depth + 1, maxDepth);
+    }
+  }
+}
+
 export async function collectWorktreeDiffText(
   store: CodeStore,
   options?: { fallbackToHeadCommit?: boolean },
@@ -493,36 +540,9 @@ export async function collectWorktreeDiffText(
     rootDiff = res.code === 0 ? res.stdout : "";
   }
   if (!rootDiff) return "";
-  const subBaseByPath = new Map<string, string>();
-  let candidate = "";
-  for (const raw of rootDiff.split("\n")) {
-    const line = raw.trim();
-    if (line.startsWith("+++ b/")) candidate = normalizeRelPath(line.slice(6).trim());
-    else if (candidate && isSubprojectCommitLine(line)) {
-      if (line.startsWith("-Subproject commit ")) {
-        subBaseByPath.set(candidate, line.slice("-Subproject commit ".length).trim());
-      } else if (!subBaseByPath.has(candidate)) {
-        subBaseByPath.set(candidate, "HEAD");
-      }
-    }
-  }
-  if (subBaseByPath.size === 0) return rootDiff;
   const indexedFiles = store.getAllFiles();
   const parts = [rootDiff];
-  for (const [sub, baseRef] of subBaseByPath.entries()) {
-    const prefix = `${sub}/`;
-    if (!indexedFiles.some((f) => f.filePath.startsWith(prefix))) continue;
-    const subRes = await store.runner.run({
-      command: "git", args: ["diff", baseRef, "--unified=0"], env: {}, cwd: `${store.projectRoot}/${sub}`,
-    });
-    if (subRes.code === 0 && subRes.stdout.trim()) {
-      const rewritten = subRes.stdout
-        .split("\n")
-        .map((l) => (l.startsWith("+++ b/") ? `+++ b/${sub}/${normalizeRelPath(l.slice(6).trim())}` : l))
-        .join("\n");
-      parts.push(rewritten);
-    }
-  }
+  await expandSubmoduleDiffs(store, "", rootDiff, indexedFiles, parts, 0, 2);
   return parts.join("\n");
 }
 

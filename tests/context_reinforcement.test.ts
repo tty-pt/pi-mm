@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { ReinforcementScheduler, isStandingDirective, synthesizeReinforcementBlockFromDirectives } from "../src/hooks/reinforcement.ts";
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import { discoverAvailableSkills, ReinforcementScheduler, isStandingDirective, synthesizeReinforcementBlockFromDirectives } from "../src/hooks/reinforcement.ts";
 import { DEFAULT_REINFORCEMENT_CONFIG } from "../src/config.ts";
 
 Deno.test("context_reinforcement: isStandingDirective correctly identifies standing rules", () => {
@@ -119,3 +121,17 @@ Deno.test("context_reinforcement: synthesizeReinforcementBlockFromDirectives ord
   assert.ok(idxNewest < idxRecent, "Newest directive must appear before recent directive");
   assert.ok(idxRecent < idxOld, "Recent directive must appear before old directive");
 });
+
+Deno.test("context_reinforcement: discoverAvailableSkills finds .agents/skills and optional .business/.agents/skills", async () => {
+  const tmpDir = await Deno.makeTempDir({ prefix: "mm-skills-test-" });
+  try {
+    mkdirSync(join(tmpDir, ".agents/skills/alpha-skill"), { recursive: true });
+    mkdirSync(join(tmpDir, ".business/.agents/skills/beta-skill"), { recursive: true });
+    const found = discoverAvailableSkills(tmpDir);
+    assert.ok(found.includes("alpha-skill"), "must discover skills in .agents/skills");
+    assert.ok(found.includes("beta-skill"), "must discover skills in .business/.agents/skills when present");
+  } finally {
+    await Deno.remove(tmpDir, { recursive: true });
+  }
+});
+

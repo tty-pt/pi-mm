@@ -243,7 +243,10 @@ export function discoverAvailableSkills(cwd?: string): string[] {
   const candidateDirs: string[] = [];
 
   if (cwd) {
+    candidateDirs.push(join(cwd, ".agents", "skills"));
     candidateDirs.push(join(cwd, ".pi", "skills"));
+    candidateDirs.push(join(cwd, ".business", ".agents", "skills"));
+    candidateDirs.push(join(cwd, ".business", ".pi", "skills"));
   }
   const home = typeof process !== "undefined" ? process.env?.HOME : undefined;
   if (home) {

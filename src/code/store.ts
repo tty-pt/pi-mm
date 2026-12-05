@@ -22,7 +22,7 @@ import { createDefaultRunner, resolveRuntimeCwd } from "../session/store.ts";
 import { debugLog } from "../debug.ts";
 
 const MANIFEST_VERSION = 6;
-const DEFAULT_MAX_FILES = 2500;
+const DEFAULT_MAX_FILES = 4000;
 const DEFAULT_SWEEP_THROTTLE_MS = 60000;
 const CORM_QUERY_TIMEOUT_MS = 1500;
 
