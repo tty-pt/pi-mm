@@ -2,6 +2,11 @@
 
 All notable changes to the `@tty-pt/pi-mm` package will be documented in this file.
 
+## [0.9.2] - 2026-12-05
+
+### Changed
+- feat(code,hooks): index optional .business workspace, expand nested submodule diffs & discover .agents/skills
+
 ## [0.9.1] - 2026-12-03
 
 ### Added
